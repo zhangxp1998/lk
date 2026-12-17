@@ -57,12 +57,26 @@ static inline uint32_t psci_function_64(uint32_t func) {
 #endif
 }
 
+bool psci_is_present(void) {
+    return psci_present;
+}
+
 uint32_t psci_version(void) {
     return psci_call(PSCI_VERSION, 0, 0, 0);
 }
 
 int psci_cpu_on(ulong mpidr, ulong entrypoint, uint32_t cpu_num) {
     return psci_call(psci_function_64(PSCI_CPU_ON), mpidr, entrypoint, cpu_num);
+}
+
+int psci_cpu_off(void) {
+    // PSCI_CPU_OFF is always SMC32 per ARM DEN 0022 (no 64-bit variant).
+    return psci_call(PSCI_CPU_OFF, 0, 0, 0);
+}
+
+int psci_affinity_info(ulong target_affinity, uint32_t lowest_affinity_level) {
+    return psci_call(psci_function_64(PSCI_AFFINITY_INFO), target_affinity,
+                     lowest_affinity_level, 0);
 }
 
 void psci_system_off(void) {
