@@ -17,13 +17,25 @@
 
 #include "uefi_platform.h"
 
+#include <arch.h>
 #include <arch/arm64.h>
+#if ARCH_ARM64
+#include <arch/arm64/mp.h>
+#endif
+#include <arch/ops.h>
+#if WITH_DEV_POWER_PSCI
+#include <dev/power/psci.h>
+#endif
+#include <kernel/mp.h>
+#include <kernel/thread.h>
 #include <lib/bio.h>
 #include <lib/watchdog.h>
 #include <libfdt.h>
 #include <lk/err.h>
 #include <lk/trace.h>
 #include <platform.h>
+#include <platform/time.h>
+#include <platform/timer.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <uefi/protocols/dt_fixup_protocol.h>
@@ -197,8 +209,155 @@ __WEAK EfiStatus fixup_kernel_commandline(
   return EFI_STATUS_SUCCESS;
 }
 
+namespace {
+
+#if WITH_SMP
+constexpr lk_time_t kCpuOffTimeoutMs = 1000;
+
+int secondary_cpu_off_thread(void* arg) {
+  (void)arg;
+  arch_disable_ints();
+#if PLATFORM_HAS_DYNAMIC_TIMER
+  platform_stop_timer();
+#endif
+  mp_set_curr_cpu_active(false);
+#if WITH_DEV_POWER_PSCI
+  if (psci_is_present()) {
+    psci_cpu_off();
+  }
+#endif
+  for (;;) {
+    arch_idle();
+  }
+}
+
+void wait_for_cpus_inactive(uint32_t cpu_mask) {
+  if (cpu_mask == 0) {
+    return;
+  }
+  const lk_time_t start = current_time();
+  while (true) {
+    const uint32_t active = mp_get_active_mask();
+    if ((active & cpu_mask) == 0) {
+      return;
+    }
+    if ((current_time() - start) >= kCpuOffTimeoutMs) {
+      printf("WARN: timed out waiting for secondary CPUs to go inactive "
+             "(target=0x%x active=0x%x)\n",
+             cpu_mask, active);
+      return;
+    }
+    arch_spinloop_pause();
+  }
+}
+
+#if WITH_DEV_POWER_PSCI && ARCH_ARM64
+void wait_for_psci_cpus_off(uint32_t cpu_mask) {
+  if (cpu_mask == 0) {
+    return;
+  }
+  if (!psci_is_present()) {
+    return;
+  }
+  const lk_time_t start = current_time();
+  for (uint cpu = 0; cpu < SMP_MAX_CPUS; cpu++) {
+    if ((cpu_mask & (1U << cpu)) == 0) {
+      continue;
+    }
+    const uint64_t raw_mpidr = arm64_cpu_num_to_mpidr(cpu);
+    if (raw_mpidr == UINT64_MAX) {
+      continue;
+    }
+    const ulong target_affinity =
+        static_cast<ulong>(arm64_mpidr_to_affinity(raw_mpidr));
+    int info = PSCI_RET_NOT_SUPPORTED;
+    while (true) {
+      info = psci_affinity_info(target_affinity, 0);
+      if (info == PSCI_AFFINITY_INFO_OFF) {
+        break;
+      }
+      if (info < 0) {
+        break;
+      }
+      if ((current_time() - start) >= kCpuOffTimeoutMs) {
+        break;
+      }
+      arch_spinloop_pause();
+    }
+    if (info == PSCI_RET_NOT_SUPPORTED) {
+      printf("WARN: PSCI_AFFINITY_INFO not supported; skipping remaining "
+             "CPU power-off checks\n");
+      return;
+    }
+    if (info != PSCI_AFFINITY_INFO_OFF) {
+      printf("WARN: cpu %u (affinity 0x%lx) did not reach PSCI OFF "
+             "(affinity_info=%d)\n",
+             cpu, target_affinity, info);
+    }
+  }
+}
+#endif  // WITH_DEV_POWER_PSCI && ARCH_ARM64
+
+void quiesce_secondary_cpus() {
+  static_assert(SMP_MAX_CPUS <= 32, "SMP_MAX_CPUS exceeds bitmask width");
+
+  if (arch_ints_disabled()) {
+    const uint local_cpu = arch_curr_cpu_num();
+    const uint32_t other_active = mp_get_active_mask() & ~(1U << local_cpu);
+    if (other_active != 0) {
+      printf("WARN: exit_boot_services called on cpu %u with ints disabled; "
+             "cannot quiesce secondary CPUs (active=0x%x)\n",
+             local_cpu, other_active);
+    }
+    return;
+  }
+
+  if (mp_is_cpu_active(0)) {
+    thread_set_pinned_cpu(get_current_thread(), 0);
+  }
+
+  const uint local_cpu = arch_curr_cpu_num();
+  uint32_t spawned_mask = 0;
+  for (uint cpu = 0; cpu < SMP_MAX_CPUS; cpu++) {
+    if (cpu == local_cpu) {
+      continue;
+    }
+    if (!mp_is_cpu_active(cpu)) {
+      continue;
+    }
+    thread_t* t = thread_create("uefi_cpu_off", secondary_cpu_off_thread,
+                                nullptr, HIGHEST_PRIORITY, DEFAULT_STACK_SIZE);
+    if (t == nullptr) {
+      printf("WARN: failed to create cpu_off thread for cpu %u\n", cpu);
+      continue;
+    }
+    spawned_mask |= (1U << cpu);
+    thread_set_pinned_cpu(t, static_cast<int>(cpu));
+    thread_resume(t);
+  }
+
+  wait_for_cpus_inactive(spawned_mask);
+#if WITH_DEV_POWER_PSCI && ARCH_ARM64
+  wait_for_psci_cpus_off(spawned_mask);
+#endif
+}
+#else
+void quiesce_secondary_cpus() {}
+#endif  // WITH_SMP
+
+}  // namespace
+
 __WEAK EfiStatus exit_boot_services(EfiHandle image_handle, size_t map_key) {
   printf("%s is called\n", __FUNCTION__);
+
+  quiesce_secondary_cpus();
+  arch_disable_ints();
+#if PLATFORM_HAS_DYNAMIC_TIMER
+  platform_stop_timer();
+#endif
+  platform_quiesce();
+  arch_quiesce();
+
   return EFI_STATUS_SUCCESS;
 }
 

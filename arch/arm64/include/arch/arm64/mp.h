@@ -45,4 +45,12 @@ static inline uint arch_curr_cpu_num(void) {
 // Translate a CPU number back to the MPIDR of the CPU.
 uint64_t arm64_cpu_num_to_mpidr(uint cpu_num);
 
+// Mask for the MPIDR_EL1 affinity bits (Aff3[39:32], Aff2..Aff0[23:0]),
+// clearing RES1 bit 31 and status bits [30:24] per ARM DEN 0022.
+#define ARM64_MPIDR_AFFINITY_MASK (0xff00ffffffULL)
+
+static inline uint64_t arm64_mpidr_to_affinity(uint64_t mpidr) {
+    return mpidr & ARM64_MPIDR_AFFINITY_MASK;
+}
+
 __END_CDECLS

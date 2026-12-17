@@ -18,6 +18,7 @@ MODULE_INCLUDES += \
 	$(LKROOT)/lib/watchdog/include \
 
 MODULE_WEAK_DEPS += \
+	dev/power/psci \
 	lib/watchdog \
 
 MODULE_DEPS += \
